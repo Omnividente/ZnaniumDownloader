@@ -1,14 +1,15 @@
 let isDataLoaded = false;
 let totalPages;
 let ongoingDownloadState = null;
+let readerTab;
 
 const startButton = document.getElementById('start-download');
 const startPageInput = document.getElementById('start-page');
 const endPageInput = document.getElementById('end-page');
 const progressContainer = document.getElementById('progress-container');
 const progressText = document.getElementById('progress-text');
-const captchaNotice = document.getElementById('captcha-notice');
 const downloadError = document.getElementById('download-error');
+const captchaNotice = document.getElementById('captcha-notice');
 const formatRadios = Array.from(document.querySelectorAll('input[name="format-selector"]'));
 const formatSelectorContainer = document.getElementById('format-selector-container');
 let isFormatLocked = false;
@@ -66,7 +67,7 @@ function applyOngoingDownloadState(state) {
     }
     if (state.format) {
         const formatRadio = document.querySelector(`input[name="format-selector"][value="${state.format}"]`);
-        if (formatRadio) {
+        if (formatRadio && !formatRadio.disabled) {
             formatRadio.checked = true;
         }
     }
@@ -93,11 +94,7 @@ function resetOngoingDownloadState() {
     resetProgress();
     progressText.style.width = '';
     progressText.textContent = '0%';
-    if (isDataLoaded) {
-        validatePageRange();
-    } else {
-        startButton.disabled = false;
-    }
+    validatePageRange();
 }
 
 function getCurrentDownloadState() {
@@ -142,51 +139,70 @@ function attemptStartDownload(tabId, startPage, endPage, format) {
     });
 }
 
-document.getElementById('start-download').addEventListener('click', async function () {
-    const format = document.querySelector('input[name="format-selector"]:checked').value;
-    const startPage = parseInt(document.getElementById('start-page').value);
-    const endPage = parseInt(document.getElementById('end-page').value);
+startButton.addEventListener('click', async () => {
+    const { id: tabId, type, appBook } = readerTab;
+    const target = { tabId };
+    const format = formatRadios.find(radio => radio.checked).value;
+    const startPage = startPageInput.valueAsNumber;
+    const endPage = endPageInput.valueAsNumber;
+    let reserved = false;
+    startButton.disabled = true;
+    downloadError.hidden = true;
+
     try {
-        chrome.tabs.query({ active: true, currentWindow: true }, async function(tabs) {
-            const targetTabId = tabs[0]?.id;
-            if (typeof targetTabId !== 'number') {
-                console.error('Tab Id не найден');
-                return;
-            }
-
-            const attemptResult = await attemptStartDownload(targetTabId, startPage, endPage, format);
-            if (!attemptResult?.success) {
-                await hydrateOngoingDownloadState();
-                alert('Уже выполняется другая загрузка. Дождитесь завершения.');
-                return;
-            }
-
-            downloadError.hidden = true;
-            resetProgress();
-            chrome.scripting.executeScript({
-                target: { tabId: targetTabId },
-                func: startDownloadFromContent,
-                args: [startPage, endPage, format]
+        if (type === 'app') {
+            await chrome.scripting.executeScript({
+                target,
+                files: ['libs/pdfkit.standalone.js', 'libs/blob-stream.min.js', 'libs/SVG-to-PDFKit.js']
             });
-            progressContainer.style.display = 'flex';
-            startButton.disabled = true;
-            startPageInput.disabled = true;
-            endPageInput.disabled = true;
-            setFormatDownloadLock(true);
+        }
+
+        const attempt = await attemptStartDownload(tabId, startPage, endPage, format);
+        if (!attempt.success) {
+            await hydrateOngoingDownloadState();
+            showDownloadError(attempt.reason === 'download_in_progress'
+                ? 'Дождитесь завершения текущей загрузки.'
+                : 'Не удалось начать загрузку. Откройте расширение снова.');
+            return;
+        }
+        reserved = true;
+        applyOngoingDownloadState({ isDownloading: true, startPage, endPage, format });
+        await chrome.scripting.executeScript({
+            target,
+            func: startDownloadFromContent,
+            args: [startPage, endPage, format, appBook]
         });
     } catch (error) {
+        if (reserved) {
+            await chrome.runtime.sendMessage({ action: 'cancelPendingDownload', tabId }).catch(() => {});
+        }
+        resetOngoingDownloadState();
+        showDownloadError('Не удалось начать загрузку. Обновите вкладку с книгой.');
         console.error(error);
     }
 });
 
-function startDownloadFromContent(startPage, endPage, format) {
-    if (typeof window.startDownload !== 'function') {
-        alert("Перезагрузите страницу");
-        chrome.runtime.sendMessage({ action: 'setError', text: "Перезагрузите страницу Знаниума" });
+function startDownloadFromContent(startPage, endPage, format, appBook) {
+    const start = appBook ? window.startAppDownload : window.startDownload;
+    const reportStartError = () => chrome.runtime.sendMessage({
+        action: 'stopDownload',
+        error: 'Обновите вкладку с книгой и повторите загрузку.'
+    });
+    if (typeof start !== 'function') {
+        reportStartError();
         return;
     }
-    chrome.runtime.sendMessage({ action: "startDownload", startPage, endPage, format });
-    window.startDownload(startPage, endPage, format);
+    chrome.runtime.sendMessage({ action: 'startDownload', startPage, endPage, format })
+        .then(() => start(startPage, endPage, appBook ?? format))
+        .catch(error => {
+            console.error(error);
+            return reportStartError();
+        });
+}
+
+function showDownloadError(text) {
+    downloadError.textContent = text;
+    downloadError.hidden = false;
 }
 
 chrome.runtime.onMessage.addListener(function(request) {
@@ -196,8 +212,7 @@ chrome.runtime.onMessage.addListener(function(request) {
     }
     if (request.action === 'stopDownload' && request.error) {
         resetOngoingDownloadState();
-        downloadError.textContent = request.error;
-        downloadError.hidden = false;
+        showDownloadError(request.error);
         return;
     }
     if (request.action === 'updateProgress') {
@@ -206,10 +221,10 @@ chrome.runtime.onMessage.addListener(function(request) {
         if (progress >= 100) {
             ongoingDownloadState = null;
             progressText.textContent = 'Загрузка завершена';
-            document.getElementById('start-download').disabled = false;
             document.getElementById('start-page').disabled = false;
             document.getElementById('end-page').disabled = false;
             setFormatDownloadLock(false);
+            validatePageRange();
         }
     } else if (request.action === 'setError') {
         ongoingDownloadState = null;
@@ -222,70 +237,79 @@ chrome.runtime.onMessage.addListener(function(request) {
 
 window.onload = async function () {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !isZnaniumReader(tab.url)) {
+    const type = getZnaniumReaderType(tab?.url);
+    if (!type) {
         document.body.innerHTML = `
         <div style="padding:12px;font-family:sans-serif;">
-            Расширение работает только в читалке Знаниума:
+            Откройте книгу в читалке Знаниума.
             <br><code>https://znanium.ru/read?id=...</code>
+            <br><code>https://app.znanium.ru/reader/...</code>
         </div>`;
         return;
     }
 
+    readerTab = { id: tab.id, type, appBook: null };
+    const target = { tabId: tab.id };
+    const epubOption = document.getElementById('epub');
+    if (type === 'app') epubOption.disabled = true;
     await hydrateOngoingDownloadState();
 
-    chrome.storage.local.get(['format'], function(data) {
-        if (ongoingDownloadState) return;
-        if (data.format !== undefined) {
-            document.querySelector(`input[name="format-selector"][value="${data.format}"]`).checked = true;
-        }
-    });
-
     try {
-        chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: getLastPageNumber,
-        }, (results) => {
-            const lastPage = results?.[0]?.result ?? 1;
-            totalPages = lastPage;
-            if (!ongoingDownloadState) {
-                document.getElementById('end-page').value = totalPages;
+        if (type === 'app') {
+            const [reader] = await chrome.scripting.executeScript({ target, files: ['app-reader.js'] });
+            const pageCount = reader?.result;
+            if (!Number.isInteger(pageCount) || pageCount < 1) {
+                showDownloadError('Дождитесь, пока в читалке появится номер страницы, затем откройте расширение снова.');
+                return;
             }
-            document.getElementById('end-page').setAttribute('max', totalPages);
-            validatePageRange();
-        });
+            const path = new URL(tab.url).pathname;
+            readerTab.appBook = { path, title: await getAppBookTitle(path.split('/')[2]) };
+            setBookPageCount(pageCount);
+            return;
+        }
 
-        chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: checkEpubAvailability,
-        }, (results) => {
-            const epubAvailable = results?.[0]?.result;
-            const epubOption = document.querySelector(`input[name="format-selector"][value="epub"]`);
-            const pdfOption = document.querySelector(`input[name="format-selector"][value="pdf"]`);
-            
-            if (!epubAvailable) {
-                epubOption.disabled = true;
-                pdfOption.checked = true;
-            } else {
-                epubOption.disabled = false;
-            }
-        });
+        const [[pages], [capabilities], preferences] = await Promise.all([
+            chrome.scripting.executeScript({ target, func: getLastPageNumber }),
+            chrome.scripting.executeScript({ target, func: checkEpubAvailability }),
+            chrome.storage.local.get('format')
+        ]);
+        epubOption.disabled = !capabilities?.result;
+        if (epubOption.disabled) {
+            document.getElementById('pdf').checked = true;
+        } else if (!ongoingDownloadState && preferences.format === 'epub') {
+            epubOption.checked = true;
+        }
+        setBookPageCount(pages?.result ?? 1);
     } catch (error) {
-        console.error(error)
+        showDownloadError('Обновите вкладку с книгой и снова откройте расширение.');
+        console.error(error);
     }
-    isDataLoaded = true;
 };
 
-function isZnaniumReader(url) {
-  try {
-    const u = new URL(url);
-    return (
-      u.hostname === 'znanium.ru' &&
-      u.pathname === '/read' &&
-      u.searchParams.has('id')
-    );
-  } catch {
-    return false;
-  }
+async function getAppBookTitle(bookId) {
+    try {
+        const response = await fetch(`https://znanium.ru/catalog/document?id=${bookId}`, {
+            credentials: 'omit',
+            signal: AbortSignal.timeout(3000)
+        });
+        if (!response.ok) return null;
+
+        const catalog = document.createElement('template');
+        catalog.innerHTML = await response.text();
+        const title = catalog.content.querySelector('h1.book-single__title')?.textContent;
+        return title?.replace(/\s+/g, ' ').trim() || null;
+    } catch {
+        return null;
+    }
+}
+
+function setBookPageCount(pageCount) {
+    totalPages = pageCount;
+    startPageInput.max = totalPages;
+    endPageInput.max = totalPages;
+    if (!ongoingDownloadState) endPageInput.value = totalPages;
+    isDataLoaded = true;
+    validatePageRange();
 }
 
 function getLastPageNumber() {
@@ -311,23 +335,22 @@ function setProgress(percentage) {
 }
 
 function validatePageRange() {
-    if (!isDataLoaded) return;
-    if (ongoingDownloadState) {
+    if (!isDataLoaded || ongoingDownloadState) {
         startButton.disabled = true;
         return;
     }
-    const startPage = parseInt(document.getElementById('start-page').value);
-    const endPage = parseInt(document.getElementById('end-page').value);
+    const startPage = startPageInput.valueAsNumber;
+    const endPage = endPageInput.valueAsNumber;
     let isValid = true;
 
-    if (isNaN(startPage) || startPage < 1 || startPage > totalPages || startPage > endPage) {
+    if (!Number.isInteger(startPage) || startPage < 1 || startPage > totalPages || startPage > endPage) {
         isValid = false;
         document.getElementById('start-page').style.borderColor = 'red';
     } else {
         document.getElementById('start-page').style.borderColor = '';
     }
 
-    if (isNaN(endPage) || endPage < 1 || endPage > totalPages) {
+    if (!Number.isInteger(endPage) || endPage < 1 || endPage > totalPages) {
         isValid = false;
         document.getElementById('end-page').style.borderColor = 'red';
     } else {

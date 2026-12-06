@@ -10,6 +10,7 @@
   ],
   "host_permissions": [
     "https://znanium.ru/*",
+    "https://app.znanium.ru/*",
     "https://api.github.com/"
   ],
   "action": {

@@ -1,3 +1,5 @@
+importScripts('reader-route.js');
+
 const DOWNLOAD_PENDING_TIMEOUT = 2000;
 let currentDownload = null;
 let pendingDownloadTimer = null;
@@ -102,6 +104,13 @@ async function handleDownloadMessage(request, sender) {
         return { success: true };
     }
 
+    if (request.action === "cancelPendingDownload") {
+        if (currentDownload?.status === "pending" && currentDownload.tabId === request.tabId) {
+            return resetDownloadState(request.tabId);
+        }
+        return;
+    }
+
     if (request.action === "getCurrentDownloadState") {
         const download = currentDownload;
         if (!download) return { isDownloading: false };
@@ -170,13 +179,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   if (!tab.url) return;
 
-  const url = new URL(tab.url);
-  const isZnaniumReader =
-    url.hostname === 'znanium.ru' &&
-    url.pathname === '/read' &&
-    url.searchParams.has('id');
-
-  if (isZnaniumReader) {
+  if (getZnaniumReaderType(tab.url)) {
     chrome.action.enable(tabId);
     chrome.action.setPopup({ tabId, popup: 'popup.html' });
   } else {
